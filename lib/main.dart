@@ -5,7 +5,9 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as path;
 import 'dart:io';
+import 'dart:async';
 import 'package:currency_note_app/classifier_service.dart';
+import 'package:perfect_volume_control/perfect_volume_control.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -64,6 +66,7 @@ class _CameraScreenState extends State<CameraScreen> {
   String _statusMessage = 'Camera ready';
   String _detectedDenomination = '';
   double _confidence = 0.0;
+  StreamSubscription<double>? _volumeSubscription;
 
   @override
   void initState() {
@@ -71,6 +74,20 @@ class _CameraScreenState extends State<CameraScreen> {
     _initializeCamera();
     _initializeTts();
     _classifier.loadModel();
+    _initializeVolumeListener();
+  }
+
+  void _initializeVolumeListener() {
+    // Hide system volume UI for cleaner experience
+    PerfectVolumeControl.hideUI = true;
+    
+    // Listen to volume button presses
+    _volumeSubscription = PerfectVolumeControl.stream.listen((volume) {
+      // Trigger capture when volume button is pressed (if not already capturing)
+      if (!_isCapturing) {
+        _captureImage();
+      }
+    });
   }
 
   void _initializeCamera() {
@@ -108,6 +125,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
   @override
   void dispose() {
+    _volumeSubscription?.cancel();
     _controller.dispose();
     _tts.stop();
     _classifier.dispose();
