@@ -8,6 +8,8 @@ import 'dart:io';
 import 'dart:async';
 import 'package:currency_note_app/classifier_service.dart';
 import 'package:perfect_volume_control/perfect_volume_control.dart';
+import 'package:google_mlkit_object_detection/google_mlkit_object_detection.dart';
+import 'package:google_mlkit_commons/google_mlkit_commons.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -63,14 +65,19 @@ class _CameraScreenState extends State<CameraScreen> {
   final FlutterTts _tts = FlutterTts();
   final ClassifierService _classifier = ClassifierService();
   bool _isCapturing = false;
-  String _statusMessage = 'Camera ready';
+  bool _isProcessingFrame = false;
+  bool _isCooldown = false;
+  String _statusMessage = 'Scanning...';
   String _detectedDenomination = '';
   double _confidence = 0.0;
   StreamSubscription<double>? _volumeSubscription;
+  late ObjectDetector _objectDetector;
 
   @override
   void initState() {
     super.initState();
+
+    
     _initializeCamera();
     _initializeTts();
     _classifier.loadModel();
@@ -97,7 +104,85 @@ class _CameraScreenState extends State<CameraScreen> {
       enableAudio: false,
     );
     
-    _initializeControllerFuture = _controller.initialize();
+    _initializeControllerFuture = _controller.initialize().then((_) {
+      if (!mounted) return;
+    });
+  }
+
+  InputImage? _inputImageFromCameraImage(CameraImage image) {
+    final format = InputImageFormatValue.fromRawValue(image.format.raw);
+    if (format == null) {
+      // Hardcode fallback for iOS BGRA8888
+      if (Platform.isIOS) {
+        return InputImage.fromBytes(
+          bytes: image.planes.first.bytes,
+          metadata: InputImageMetadata(
+            size: Size(image.width.toDouble(), image.height.toDouble()),
+            rotation: InputImageRotationValue.fromRawValue(widget.camera.sensorOrientation) ?? InputImageRotation.rotation90deg,
+            format: InputImageFormat.bgra8888,
+            bytesPerRow: image.planes.first.bytesPerRow,
+          ),
+        );
+      }
+      return null;
+    }
+    
+    final rotation = InputImageRotationValue.fromRawValue(widget.camera.sensorOrientation);
+    if (rotation == null) return null;
+
+    return InputImage.fromBytes(
+      bytes: image.planes.first.bytes,
+      metadata: InputImageMetadata(
+        size: Size(image.width.toDouble(), image.height.toDouble()),
+        rotation: rotation,
+        format: format,
+        bytesPerRow: image.planes.first.bytesPerRow,
+      ),
+    );
+  }
+
+  Future<void> _processCameraFrame(CameraImage image) async {
+    if (_isProcessingFrame || _isCooldown || _isCapturing) return;
+
+    _isProcessingFrame = true;
+
+    try {
+      final inputImage = _inputImageFromCameraImage(image);
+      if (inputImage == null) {
+        debugPrint("ML_KIT: Input image format rejected");
+        return;
+      }
+
+      final objects = await _objectDetector.processImage(inputImage);
+      
+      if (objects.isNotEmpty) {
+        final rect = objects.first.boundingBox;
+        final objectArea = rect.width * rect.height;
+        final totalArea = image.width * image.height;
+        final percentage = objectArea / totalArea;
+
+        debugPrint("ML_KIT: Object found! Area % = ${percentage * 100}");
+
+        // Smart Capture: If the note takes up more than 30% of the screen, snap!
+        if (percentage > 0.30) {
+          debugPrint("ML_KIT: Area > 30%, triggering capture!");
+          // Stop stream immediately to freeze frame and free resources
+          await _controller.stopImageStream();
+          // Trigger the high-res capture
+          _captureImage();
+        }
+      } else {
+         debugPrint("ML_KIT: No objects detected");
+      }
+    } catch (e) {
+      debugPrint('Frame processing error: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isProcessingFrame = false;
+        });
+      }
+    }
   }
 
   Future<void> _initializeTts() async {
@@ -125,7 +210,7 @@ class _CameraScreenState extends State<CameraScreen> {
 
   @override
   void dispose() {
-    _volumeSubscription?.cancel();
+        _volumeSubscription?.cancel();
     _controller.dispose();
     _tts.stop();
     _classifier.dispose();
@@ -137,7 +222,7 @@ class _CameraScreenState extends State<CameraScreen> {
   }
 
   Future<void> _captureImage() async {
-    if (_isCapturing) return;
+    if (_isCapturing || _isCooldown) return;
     
     setState(() {
       _isCapturing = true;
@@ -174,18 +259,66 @@ class _CameraScreenState extends State<CameraScreen> {
 
       // Run inference
       final result = await _classifier.predict(imagePath);
-      
-      setState(() {
-        _detectedDenomination = result['label'];
-        _confidence = result['confidence'];
-        _statusMessage = 'Analysis complete';
-      });
+      final String tempDenomination = result['label'];
+      final double tempConfidence = result['confidence'];
 
       // Announce result
-      if (_detectedDenomination != 'Error') {
-        await _speak('Detected denomination is $_detectedDenomination rupees');
+      if (tempDenomination != 'Error' && tempDenomination != '' && tempDenomination != 'Unknown') {
+        // Run YOLO on the saved image file
+        final usabilityResult = await _classifier.checkUsabilityFile(imagePath, tempDenomination);
+        
+        // GATEKEEPER: If YOLO didn't find a currency note in the image, the CNN was just hallucinating!
+        if (usabilityResult['noteBox'] == null) {
+          setState(() {
+            _detectedDenomination = 'Unknown';
+            _statusMessage = 'Could not detect any currency note.';
+            _isCapturing = false;
+          });
+          await _speak('Could not detect any currency note.');
+          return;
+        }
+
+        final isUsable = usabilityResult['isUsable'] as bool;
+        final percentageStr = usabilityResult['percentage'] != null ? (usabilityResult['percentage'] as double).toStringAsFixed(1) : "0.0";
+        final isStained = usabilityResult['percentage'] != null && (usabilityResult['percentage'] as double) > 0;
+        
+        setState(() {
+           _detectedDenomination = tempDenomination;
+           _confidence = tempConfidence;
+           if (isStained) {
+             _statusMessage = 'Result: $_detectedDenomination\nStain Area: $percentageStr%\n${isUsable ? "Usable" : "Unusable"}';
+           } else {
+             _statusMessage = 'Result: $_detectedDenomination\nClean';
+           }
+        });
+
+        if (isUsable) {
+          if (isStained) {
+             _speak('Detected $_detectedDenomination rupees. Minor stain of $percentageStr percent detected, but still usable.');
+          } else {
+             _speak('Detected $_detectedDenomination rupees.');
+          }
+        } else {
+          _speak('Detected $_detectedDenomination rupees. Warning: Note is unusable. Stain covers $percentageStr percent.');
+        }
+
+        if (mounted) {
+          _showResultDialog(imagePath, usabilityResult, _detectedDenomination);
+        }
+      } else if (tempDenomination == 'Unknown') {
+        setState(() {
+          _detectedDenomination = 'Unknown';
+          _confidence = tempConfidence;
+          _statusMessage = 'Analysis complete';
+        });
+        _speak('No currency note recognized. Please hold a note in view.');
       } else {
-        await _speak('Could not identify the currency');
+        setState(() {
+          _detectedDenomination = tempDenomination;
+          _confidence = tempConfidence;
+          _statusMessage = 'Analysis complete';
+        });
+        _speak('No currency note recognized.');
       }
       
       // Show success message
@@ -204,17 +337,22 @@ class _CameraScreenState extends State<CameraScreen> {
       
       // Reset status after delay
       await Future.delayed(const Duration(seconds: 4));
-      setState(() {
-        _statusMessage = 'Camera ready';
-      });
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Scanning...';
+          _isCapturing = false;
+        });
+      }
+      
+
       
     } catch (e) {
       await _speak('Error during analysis');
-      setState(() {
-        _statusMessage = 'Error: ${e.toString()}';
-      });
-      
       if (mounted) {
+        setState(() {
+          _statusMessage = 'Error: ${e.toString()}';
+        });
+        
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
@@ -226,10 +364,18 @@ class _CameraScreenState extends State<CameraScreen> {
           ),
         );
       }
-    } finally {
-      setState(() {
-        _isCapturing = false;
-      });
+      if (mounted) {
+        setState(() {
+          _isCapturing = false;
+        });
+      }
+      
+      _isCooldown = false;
+      if (mounted && !_controller.value.isStreamingImages) {
+        _controller.startImageStream((CameraImage image) {
+          _processCameraFrame(image);
+        });
+      }
     }
   }
 
@@ -288,7 +434,9 @@ class _CameraScreenState extends State<CameraScreen> {
                           if (_detectedDenomination.isNotEmpty) ...[
                             const SizedBox(height: 8),
                             Text(
-                              'Rs. $_detectedDenomination',
+                              (_detectedDenomination == 'Unknown' || _detectedDenomination == 'Other') 
+                                  ? _detectedDenomination 
+                                  : 'Rs. $_detectedDenomination',
                               style: const TextStyle(
                                 color: Colors.green,
                                 fontSize: 32,
@@ -445,4 +593,113 @@ class _CameraScreenState extends State<CameraScreen> {
       ),
     );
   }
+
+  void _showResultDialog(String imagePath, Map<String, dynamic> usabilityResult, String denomination) {
+    final boxes = (usabilityResult['boxes'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+    final Map<String, dynamic>? noteBox = usabilityResult['noteBox'] as Map<String, dynamic>?;
+    final yoloSize = usabilityResult['yoloInputSize'] as int? ?? 1024;
+    final isUsable = usabilityResult['isUsable'] as bool;
+    final percentage = usabilityResult['percentage'] != null ? (usabilityResult['percentage'] as double).toStringAsFixed(1) : "0.0";
+
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Detected: Rs. $denomination'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(isUsable ? 'Usable Note ($percentage% Stained)' : 'UNUSABLE NOTE ($percentage% Stained)'),
+            const SizedBox(height: 10),
+            Container(
+              width: 300,
+              height: 300,
+              decoration: BoxDecoration(
+                image: DecorationImage(
+                  image: FileImage(File(imagePath)),
+                  fit: BoxFit.fill,
+                ),
+                border: Border.all(color: Colors.blue),
+              ),
+              child: CustomPaint(
+                painter: StainPainter(boxes, noteBox, yoloSize),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class StainPainter extends CustomPainter {
+  final List<Map<String, dynamic>> boxes;
+  final Map<String, dynamic>? noteBox;
+  final int yoloSize;
+
+  StainPainter(this.boxes, this.noteBox, this.yoloSize);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Draw the invisible Text Bound Box (The Currency Note outline) in Green
+    if (noteBox != null) {
+      final greenPaint = Paint()
+        ..color = Colors.greenAccent
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.0;
+        
+      double nx = noteBox!['x'] as double;
+      double ny = noteBox!['y'] as double;
+      double nw = noteBox!['w'] as double;
+      double nh = noteBox!['h'] as double;
+      
+      double nLeft = (nx - nw / 2) * size.width;
+      double nTop = (ny - nh / 2) * size.height;
+      double nBoxWidth = nw * size.width;
+      double nBoxHeight = nh * size.height;
+      
+      canvas.drawRect(Rect.fromLTWH(nLeft, nTop, nBoxWidth, nBoxHeight), greenPaint);
+    }
+
+    // Draw YOLO stain boxes in Red
+
+
+    final redPaint = Paint()
+      ..color = Colors.red
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3.0;
+
+    for (var box in boxes) {
+      double x = box['x'] as double;
+      double y = box['y'] as double;
+      double w = box['w'] as double;
+      double h = box['h'] as double;
+      
+      double left, top, boxWidth, boxHeight;
+
+      if (w <= 1.0 && h <= 1.0) {
+        // Normalized coordinates (0.0 to 1.0)
+        left = (x - w / 2) * size.width;
+        top = (y - h / 2) * size.height;
+        boxWidth = w * size.width;
+        boxHeight = h * size.height;
+      } else {
+        // Absolute pixel coordinates (0 to yoloSize)
+        left = (x - w / 2) / yoloSize * size.width;
+        top = (y - h / 2) / yoloSize * size.height;
+        boxWidth = w / yoloSize * size.width;
+        boxHeight = h / yoloSize * size.height;
+      }
+
+      canvas.drawRect(Rect.fromLTWH(left, top, boxWidth, boxHeight), redPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => true;
 }
